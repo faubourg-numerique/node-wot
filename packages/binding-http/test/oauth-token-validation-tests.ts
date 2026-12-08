@@ -26,6 +26,8 @@ import { promisify } from "util";
 should();
 
 describe("OAuth2.0 Validator tests", () => {
+    const credentials = { username: "test-client", password: "test-secret" };
+
     it("should create an introspection validator", () => {
         const config: IntrospectionEndpoint = {
             name: "introspection_endpoint",
@@ -65,6 +67,15 @@ describe("OAuth2.0 Validator tests", () => {
 
             introspectEndpoint.use("/invalidContent", (req, res) => {
                 return res.status(200).end();
+            });
+
+            const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64")}`;
+            introspectEndpoint.use("/authenticated", (req, res, next) => {
+                if (req.headers.authorization !== authorization) {
+                    res.status(401).end();
+                    return;
+                }
+                next();
             });
 
             introspectEndpoint.use((req, res) => {
@@ -129,6 +140,21 @@ describe("OAuth2.0 Validator tests", () => {
             };
 
             const valid = await this.validator.validate(req as http.IncomingMessage, ["1", "2"], /.*/g);
+            valid.should.eql(true);
+        }
+
+        @test async "should authenticate the introspection request"() {
+            const config: IntrospectionEndpoint = {
+                name: "introspection_endpoint",
+                endpoint: "http://localhost:7777/authenticated",
+                credentials,
+            };
+            const req = {
+                headers: { authorization: "Bearer active" },
+                url: "http://test",
+            };
+
+            const valid = await create(config).validate(req as http.IncomingMessage, ["1"], /coolClient/);
             valid.should.eql(true);
         }
 

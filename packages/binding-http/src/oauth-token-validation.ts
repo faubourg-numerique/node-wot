@@ -94,7 +94,7 @@ export class EndpointValidator extends Validator {
 
     async validate(tokenRequest: http.IncomingMessage, scopes: Array<string>, clients: RegExp): Promise<boolean> {
         const token = extractTokenFromRequest(tokenRequest);
-        const request = new Request(this.config.endpoint, {
+        let request = new Request(this.config.endpoint, {
             method: "POST",
             body: `token=${token}`,
             headers: {
@@ -103,8 +103,8 @@ export class EndpointValidator extends Validator {
             agent: this.agent,
         });
 
-        if (this.config.credentials) {
-            await new BasicCredential(this.config.credentials).sign(request);
+        if (this.config.credentials != null) {
+            request = await new BasicCredential(this.config.credentials).sign(request);
         }
 
         const response = await fetch(request);
