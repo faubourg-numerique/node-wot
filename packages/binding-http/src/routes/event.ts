@@ -13,8 +13,8 @@
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
 import { IncomingMessage, ServerResponse } from "http";
-import { Content, Helpers, ProtocolHelpers, createLoggers } from "@node-wot/core";
-import { isEmpty, respondUnallowedMethod, securitySchemeToHttpHeader, setCorsForThing } from "./common";
+import { Content, Helpers, createLoggers } from "@node-wot/core";
+import { isEmpty, authorizeRequest } from "./common";
 import HttpServer from "../http-server";
 
 const { warn, debug } = createLoggers("binding-http", "routes", "event");
@@ -46,26 +46,12 @@ export default async function eventRoute(
         res.end();
         return;
     }
-    // TODO: refactor this part to move into a common place
-    setCorsForThing(req, res, thing);
-    let corsPreflightWithCredentials = false;
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-
-    if (securityScheme !== "nosec" && !(await this.checkCredentials(thing, req))) {
-        if (req.method === "OPTIONS" && req.headers.origin != null) {
-            corsPreflightWithCredentials = true;
-        } else {
-            res.setHeader("WWW-Authenticate", `${securitySchemeToHttpHeader(securityScheme)} realm="${thing.id}"`);
-            res.writeHead(401);
-            res.end();
-            return;
-        }
-    }
+    const candidates = this.findRequestForms(event.forms, req.url, "subscribeevent", contentType);
+    const formIndex = await authorizeRequest(this, thing, req, res, event.forms, candidates, "GET");
+    if (formIndex == null) return;
 
     if (req.method === "GET") {
-        const options: WoT.InteractionOptions & { formIndex: number } = {
-            formIndex: ProtocolHelpers.findRequestMatchingFormIndex(event.forms, this.scheme, req.url, contentType),
-        };
+        const options: WoT.InteractionOptions & { formIndex: number } = { formIndex };
         const uriVariables = Helpers.parseUrlParameters(req.url, thing.uriVariables, event.uriVariables);
         if (!isEmpty(uriVariables)) {
             options.uriVariables = uriVariables;
@@ -106,10 +92,6 @@ export default async function eventRoute(
         // HEAD support for long polling subscription
         res.writeHead(202);
         res.end();
-    } else {
-        // may have been OPTIONS that failed the credentials check
-        // as a result, we pass corsPreflightWithCredentials
-        respondUnallowedMethod(req, res, "GET", corsPreflightWithCredentials);
     }
     // resource found and response sent
 }

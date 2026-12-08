@@ -13,8 +13,8 @@
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
 import { IncomingMessage, ServerResponse } from "http";
-import { ContentSerdes, Helpers, PropertyContentMap, createLoggers } from "@node-wot/core";
-import { respondUnallowedMethod, securitySchemeToHttpHeader, setCorsForThing } from "./common";
+import { ContentSerdes, Form, Helpers, PropertyContentMap, createLoggers } from "@node-wot/core";
+import { authorizeRequest, respondUnauthorized, selectAuthorizedForm } from "./common";
 import HttpServer from "../http-server";
 
 const { error } = createLoggers("binding-http", "routes", "properties");
@@ -38,28 +38,55 @@ export default async function propertiesRoute(
         return;
     }
 
-    // TODO: refactor this part to move into a common place
-    setCorsForThing(req, res, thing);
-    let corsPreflightWithCredentials = false;
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-
-    if (securityScheme !== "nosec" && !(await this.checkCredentials(thing, req))) {
-        if (req.method === "OPTIONS" && req.headers.origin != null) {
-            corsPreflightWithCredentials = true;
-        } else {
-            res.setHeader("WWW-Authenticate", `${securitySchemeToHttpHeader(securityScheme)} realm="${thing.id}"`);
-            res.writeHead(401);
-            res.end();
-            return;
-        }
-    }
+    const candidates = this.findRequestForms(thing.forms, req.url, "readallproperties", ContentSerdes.DEFAULT);
+    const formIndex = await authorizeRequest(this, thing, req, res, thing.forms, candidates, "GET");
+    if (formIndex == null) return;
 
     // all properties
     if (req.method === "GET") {
         try {
-            const propMap: PropertyContentMap = await thing.handleReadAllProperties({
-                formIndex: 0,
-            });
+            const propertyUrl = new URL(req.url ?? "/", "http://localhost").pathname.replace(/\/$/, "");
+            const readable = Object.entries(thing.properties).filter(([, property]) => property.writeOnly !== true);
+            const supportsRead = (form: Form) =>
+                form.op == null || Helpers.toStringArray(form.op).includes("readproperty");
+            const isScoped = (form: Form) => supportsRead(form) && (form.security != null || form.scopes != null);
+            let propMap: PropertyContentMap;
+            if (!readable.some(([, property]) => property.forms.some(isScoped))) {
+                propMap = await thing.handleReadAllProperties({ formIndex: 0 });
+            } else {
+                // Validate every included property before invoking any handler.
+                const selectedForms = new Map<string, number>();
+                for (const [name, property] of readable) {
+                    const url = `${propertyUrl}/${encodeURIComponent(name)}`;
+                    const candidates = this.findRequestForms(
+                        property.forms,
+                        url,
+                        "readproperty",
+                        ContentSerdes.DEFAULT
+                    ).filter((index) => {
+                        const form = property.forms[index];
+                        return (
+                            form != null &&
+                            supportsRead(form) &&
+                            ContentSerdes.getMediaType(form.contentType ?? ContentSerdes.DEFAULT) ===
+                                ContentSerdes.DEFAULT
+                        );
+                    });
+                    if (candidates.length === 0) continue;
+                    const selected = property.forms.some(isScoped)
+                        ? await selectAuthorizedForm(this, thing, req, property.forms, candidates)
+                        : candidates[0];
+                    if (selected == null) {
+                        respondUnauthorized(this, thing, req, res, property.forms, candidates);
+                        return;
+                    }
+                    selectedForms.set(name, selected);
+                }
+                propMap = new Map();
+                for (const [name, index] of selectedForms) {
+                    propMap.set(name, await thing.handleReadProperty(name, { formIndex: index }));
+                }
+            }
             res.setHeader("Content-Type", ContentSerdes.DEFAULT); // contentType handling?
             res.writeHead(200);
             const recordResponse: Record<string, unknown> = {};
@@ -83,9 +110,5 @@ export default async function propertiesRoute(
     } else if (req.method === "HEAD") {
         res.writeHead(202);
         res.end();
-    } else {
-        // may have been OPTIONS that failed the credentials check
-        // as a result, we pass corsPreflightWithCredentials
-        respondUnallowedMethod(req, res, "GET", corsPreflightWithCredentials);
     }
 }

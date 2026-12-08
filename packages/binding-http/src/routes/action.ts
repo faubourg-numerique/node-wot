@@ -13,14 +13,8 @@
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
 import { IncomingMessage, ServerResponse } from "http";
-import { Content, Helpers, ProtocolHelpers, createLoggers } from "@node-wot/core";
-import {
-    isEmpty,
-    respondUnallowedMethod,
-    securitySchemeToHttpHeader,
-    setCorsForThing,
-    validOrDefaultRequestContentType,
-} from "./common";
+import { Content, Helpers, createLoggers } from "@node-wot/core";
+import { isEmpty, authorizeRequest, validOrDefaultRequestContentType } from "./common";
 import HttpServer from "../http-server";
 
 const { error, warn } = createLoggers("binding-http", "routes", "action");
@@ -66,26 +60,12 @@ export default async function actionRoute(
         res.end();
         return;
     }
-    // TODO: refactor this part to move into a common place
-    setCorsForThing(req, res, thing);
-    let corsPreflightWithCredentials = false;
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-
-    if (securityScheme !== "nosec" && !(await this.checkCredentials(thing, req))) {
-        if (req.method === "OPTIONS" && req.headers.origin != null) {
-            corsPreflightWithCredentials = true;
-        } else {
-            res.setHeader("WWW-Authenticate", `${securitySchemeToHttpHeader(securityScheme)} realm="${thing.id}"`);
-            res.writeHead(401);
-            res.end();
-            return;
-        }
-    }
+    const candidates = this.findRequestForms(action.forms, req.url, "invokeaction", contentType);
+    const formIndex = await authorizeRequest(this, thing, req, res, action.forms, candidates, "POST");
+    if (formIndex == null) return;
 
     if (req.method === "POST") {
-        const options: WoT.InteractionOptions & { formIndex: number } = {
-            formIndex: ProtocolHelpers.findRequestMatchingFormIndex(action.forms, this.scheme, req.url, contentType),
-        };
+        const options: WoT.InteractionOptions & { formIndex: number } = { formIndex };
         const uriVariables = Helpers.parseUrlParameters(req.url, thing.uriVariables, action.uriVariables);
         if (!isEmpty(uriVariables)) {
             options.uriVariables = uriVariables;
@@ -107,9 +87,5 @@ export default async function actionRoute(
             res.writeHead(500);
             res.end(message);
         }
-    } else {
-        // may have been OPTIONS that failed the credentials check
-        // as a result, we pass corsPreflightWithCredentials
-        respondUnallowedMethod(req, res, "POST", corsPreflightWithCredentials);
     }
 }

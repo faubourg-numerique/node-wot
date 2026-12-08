@@ -30,6 +30,7 @@ import Servient, {
     ProtocolHelpers,
     Form,
     OAuth2SecurityScheme,
+    SecurityScheme,
     createLoggers,
 } from "@node-wot/core";
 import { HttpConfig, HttpForm, OAuth2ServerConfig } from "./http";
@@ -45,6 +46,33 @@ import actionRoute from "./routes/action";
 import eventRoute from "./routes/event";
 import propertiesRoute from "./routes/properties";
 import propertyObserveRoute from "./routes/property-observe";
+
+type FormTemplate = NonNullable<NonNullable<WoT.ExposedThingInit["forms"]>[number]>;
+
+function hasOperation(form: FormTemplate, operation: string): boolean {
+    return Array.isArray(form.op) ? form.op.includes(operation) : form.op === operation;
+}
+
+function matchesProtocol(form: FormTemplate, protocol: string): boolean {
+    const scheme = form.href?.match(/^([a-z][a-z\d+.-]*:)/i)?.[1];
+    return scheme == null || scheme.toLowerCase() === protocol;
+}
+
+function normalizeFormField(value: FormTemplate["security"]): string | string[] | undefined {
+    if (!Array.isArray(value)) return value;
+    return value.map((name) => {
+        if (typeof name !== "string") throw new Error("Form security and scopes must contain strings");
+        return name;
+    });
+}
+
+function normalizeSecurity(value: FormTemplate["security"]): Form["security"] {
+    const names = normalizeFormField(value);
+    if (!Array.isArray(names)) return names;
+    const [first, ...others] = names;
+    if (first == null) throw new Error("Form security must specify at least one security definition");
+    return [first, ...others];
+}
 
 const { debug, info, warn, error } = createLoggers("binding-http", "http-server");
 
@@ -282,13 +310,11 @@ export default class HttpServer implements ProtocolServer {
                     } while (this.things.has(uniqueUrlPath));
                     urlPath = uniqueUrlPath;
                 }
-                this.things.set(urlPath, thing);
                 paths.push(urlPath);
                 debug("HttpServer on port %d exposes %s as unique '/%s'", this.getPort(), thing.name, urlPath);
             }
 
             if (thing.id != null) {
-                this.things.set(thing.id, thing);
                 paths.push(thing.id);
                 debug("HttpServer on port %d exposes %s as unique '/%s'", this.getPort(), thing.name, thing.id);
             }
@@ -315,6 +341,9 @@ export default class HttpServer implements ProtocolServer {
                         this.addEndpoint(thing, tdTemplate, base);
                     }
                 }
+            }
+            for (const path of paths) {
+                this.things.set(path, thing);
             }
         }
     }
@@ -350,8 +379,60 @@ export default class HttpServer implements ProtocolServer {
         }
     }
 
+    private addForms(
+        form: Form,
+        forms: Form[],
+        templates: (FormTemplate | undefined)[],
+        mediaType: string,
+        firstMediaType: boolean
+    ): void {
+        const protocol = new URL(form.href).protocol;
+        const matchingTemplates = templates.filter(
+            (template): template is FormTemplate => template != null && matchesProtocol(template, protocol)
+        );
+        const operations = Helpers.toStringArray(form.op);
+        const scopedTemplates = matchingTemplates.filter(
+            (template) =>
+                (template.security != null || template.scopes != null) &&
+                (template.op == null || operations.some((op) => hasOperation(template, op)))
+        );
+        const add = (generatedForm: Form) => {
+            forms.push(generatedForm);
+            this.addUrlRewriteEndpoints(generatedForm, forms);
+        };
+        if (scopedTemplates.length === 0) {
+            add(form);
+            return;
+        }
+
+        for (const op of operations) {
+            const templatesForOperation = matchingTemplates.filter(
+                (template) =>
+                    (template.security != null ||
+                        template.scopes != null ||
+                        template.href != null ||
+                        template.contentType != null ||
+                        template.op != null) &&
+                    (template.op == null || hasOperation(template, op))
+            );
+            for (const template of templatesForOperation.length === 0 ? [{}] : templatesForOperation) {
+                // A form with an explicit media type needs to be generated only once.
+                if (template.contentType != null && !firstMediaType) continue;
+                add({
+                    ...form,
+                    op: [op],
+                    contentType: template.contentType ?? mediaType,
+                    security: normalizeSecurity(template.security),
+                    scopes: normalizeFormField(template.scopes),
+                });
+            }
+        }
+    }
+
     public addEndpoint(thing: ExposedThing, tdTemplate: WoT.ExposedThingInit, base: string): void {
-        for (const type of ContentSerdes.get().getOfferedMediaTypes()) {
+        const mediaTypes = ContentSerdes.get().getOfferedMediaTypes();
+        for (const [mediaTypeIndex, type] of mediaTypes.entries()) {
+            const firstMediaType = mediaTypeIndex === 0;
             const properties = Object.values(thing.properties);
 
             let allReadOnly = true;
@@ -385,8 +466,7 @@ export default class HttpServer implements ProtocolServer {
                     ];
                 }
                 thing.forms ??= [];
-                thing.forms.push(form);
-                this.addUrlRewriteEndpoints(form, thing.forms);
+                this.addForms(form, thing.forms, tdTemplate.forms ?? [], type, firstMediaType);
             }
 
             for (const [propertyName, property] of Object.entries(thing.properties)) {
@@ -417,9 +497,14 @@ export default class HttpServer implements ProtocolServer {
                     form.op = ["readproperty", "writeproperty"];
                 }
 
-                property.forms.push(form);
+                const templates = (tdTemplate.properties?.[propertyName]?.forms ?? []).filter(
+                    (template) =>
+                        template.op == null ||
+                        hasOperation(template, "readproperty") ||
+                        hasOperation(template, "writeproperty")
+                );
+                this.addForms(form, property.forms, templates, type, firstMediaType);
                 debug(`HttpServer on port ${this.getPort()} assigns '${href}' to Property '${propertyName}'`);
-                this.addUrlRewriteEndpoints(form, property.forms);
 
                 // if property is observable add an additional form with a observable href
                 if (property.observable === true) {
@@ -434,11 +519,26 @@ export default class HttpServer implements ProtocolServer {
                     const form = new Form(href, type);
                     form.op = ["observeproperty", "unobserveproperty"];
                     form.subprotocol = "longpoll";
-                    property.forms.push(form);
+                    const observationTemplates = (tdTemplate.properties?.[propertyName]?.forms ?? []).filter(
+                        (template) =>
+                            matchesProtocol(template, new URL(href).protocol) &&
+                            (hasOperation(template, "observeproperty") || hasOperation(template, "unobserveproperty"))
+                    );
+                    // A generated observation endpoint exposes the same value as reading the property.
+                    // Use the read policy unless the Thing explicitly supplies an observation policy.
+                    const readTemplates = templates
+                        .filter((template) => template.op == null || hasOperation(template, "readproperty"))
+                        .map((template) => ({ ...template, op: undefined }));
+                    this.addForms(
+                        form,
+                        property.forms,
+                        observationTemplates.length > 0 ? observationTemplates : readTemplates,
+                        type,
+                        firstMediaType
+                    );
                     debug(
                         `HttpServer on port ${this.getPort()} assigns '${href}' to observable Property '${propertyName}'`
                     );
-                    this.addUrlRewriteEndpoints(form, property.forms);
                 }
             }
 
@@ -458,9 +558,8 @@ export default class HttpServer implements ProtocolServer {
                 const hform: HttpForm = form;
 
                 hform["htv:methodName"] ??= "POST";
-                action.forms.push(form);
+                this.addForms(form, action.forms, tdTemplate.actions?.[actionName]?.forms ?? [], type, firstMediaType);
                 debug(`HttpServer on port ${this.getPort()} assigns '${href}' to Action '${actionName}'`);
-                this.addUrlRewriteEndpoints(form, action.forms);
             }
 
             for (const [eventName, event] of Object.entries(thing.events)) {
@@ -477,24 +576,88 @@ export default class HttpServer implements ProtocolServer {
                 );
                 form.subprotocol = "longpoll";
                 form.op = ["subscribeevent", "unsubscribeevent"];
-                event.forms.push(form);
+                this.addForms(form, event.forms, tdTemplate.events?.[eventName]?.forms ?? [], type, firstMediaType);
                 debug(`HttpServer on port ${this.getPort()} assigns '${href}' to Event '${eventName}'`);
-                this.addUrlRewriteEndpoints(form, event.forms);
             }
         }
     }
 
-    public async checkCredentials(thing: ExposedThing, req: http.IncomingMessage): Promise<boolean> {
-        debug(`HttpServer on port ${this.getPort()} checking credentials for '${thing.id}'`);
+    public findRequestForms(
+        forms: Form[] | undefined,
+        url: string | undefined,
+        operation: string,
+        contentType?: string
+    ): number[] {
+        if (forms?.some((form) => form.security != null || form.scopes != null) !== true) {
+            return [ProtocolHelpers.findRequestMatchingFormIndex(forms, this.scheme, url, contentType)];
+        }
 
+        const baseUrl = this.baseUri == null ? undefined : new URL(this.baseUri);
+        const normalizePath = (path: string) =>
+            path.replace(/%[a-fA-F0-9]{2}/g, (escape) => escape.toUpperCase()).replace(/\/$/, "");
+        const requestPath = normalizePath(new URL(url ?? "/", "http://localhost").pathname);
+        const basePath = normalizePath(baseUrl?.pathname ?? "");
+        const matching = forms
+            .map((form, index) => ({ form, index }))
+            .filter(({ form }) => {
+                if (form.op != null && !Helpers.toStringArray(form.op).includes(operation)) return false;
+                const href = form.href.replace(/\{[^}]*\}/g, "");
+                if (!URL.canParse(href)) return false;
+                const target = new URL(href);
+                if (baseUrl == null) {
+                    const port = target.port === "" ? (target.protocol === "https:" ? 443 : 80) : Number(target.port);
+                    if (target.protocol !== `${this.scheme}:` || port !== this.getPort()) return false;
+                } else if (target.origin !== baseUrl.origin) {
+                    return false;
+                }
+                const path = normalizePath(target.pathname);
+                return path === requestPath || (baseUrl != null && path === basePath + requestPath);
+            });
+        const mediaType = (form: Form) => ContentSerdes.getMediaType(form.contentType ?? ContentSerdes.DEFAULT);
+        const preferred = ContentSerdes.getMediaType(contentType ?? ContentSerdes.DEFAULT);
+        const first = matching[0]?.form;
+        const selected =
+            matching.some(({ form }) => mediaType(form) === preferred) || contentType != null || first == null
+                ? preferred
+                : mediaType(first);
+        return matching.filter(({ form }) => mediaType(form) === selected).map(({ index }) => index);
+    }
+
+    public getSecuritySchemes(thing: ExposedThing, form?: Form): SecurityScheme[] {
+        const names =
+            form?.security == null
+                ? Helpers.toStringArray(thing.security).slice(0, 1)
+                : Helpers.toStringArray(form.security);
+        return names.map((name) => {
+            if (!Object.prototype.hasOwnProperty.call(thing.securityDefinitions, name)) return { scheme: "" };
+            return thing.securityDefinitions[name];
+        });
+    }
+
+    public async checkCredentials(thing: ExposedThing, req: http.IncomingMessage, form?: Form): Promise<boolean> {
+        debug(`HttpServer on port ${this.getPort()} checking credentials for '${thing.id}'`);
         if (this.servient === null) {
             throw new Error("Servient not set");
         }
 
-        const credentials = this.servient.retrieveCredentials(thing.id);
-        // Multiple security schemes are deprecated we are not supporting them. We are only supporting one security value.
-        const selected = Helpers.toStringArray(thing.security)[0];
-        const thingSecurityScheme = thing.securityDefinitions[selected];
+        const schemes = this.getSecuritySchemes(thing, form);
+        if (schemes.length === 0 || (form?.scopes != null && !schemes.some((scheme) => scheme.scheme === "oauth2"))) {
+            return false;
+        }
+        for (const scheme of schemes) {
+            if (!(await this.checkSecurityScheme(thing, req, scheme, form))) return false;
+        }
+        return true;
+    }
+
+    private async checkSecurityScheme(
+        thing: ExposedThing,
+        req: http.IncomingMessage,
+        thingSecurityScheme: SecurityScheme,
+        form?: Form
+    ): Promise<boolean> {
+        if (!this.supportedSecuritySchemes.includes(thingSecurityScheme.scheme.toLowerCase())) return false;
+        const credentials = this.servient?.retrieveCredentials(thing.id);
         debug(`Verifying credentials with security scheme '${thingSecurityScheme.scheme}'`);
         switch (thingSecurityScheme.scheme) {
             case "nosec":
@@ -510,10 +673,8 @@ export default class HttpServer implements ProtocolServer {
             case "digest":
                 return false;
             case "oauth2": {
-                const oAuthScheme = thing.securityDefinitions[thing.security[0] as string] as OAuth2SecurityScheme;
-
-                // TODO: Support security schemes defined at affordance level
-                const scopes = Helpers.toStringArray(oAuthScheme.scopes); // validate call requires array of strings while oAuthScheme.scopes can be string or array of strings
+                const oAuthScheme = thingSecurityScheme as OAuth2SecurityScheme;
+                const scopes = Helpers.toStringArray(form?.scopes ?? oAuthScheme.scopes);
                 let valid = false;
 
                 if (!this.oAuthValidator) {
@@ -521,7 +682,12 @@ export default class HttpServer implements ProtocolServer {
                 }
 
                 try {
-                    valid = await this.oAuthValidator.validate(req, scopes, this.validOAuthClients);
+                    valid = await this.oAuthValidator.validate(
+                        req,
+                        scopes,
+                        this.validOAuthClients,
+                        form?.scopes != null
+                    );
                 } catch (err) {
                     // TODO: should we answer differently to the client if something went wrong?
                     error("OAuth authorization error; sending unauthorized response error");
@@ -531,7 +697,8 @@ export default class HttpServer implements ProtocolServer {
 
                 return valid;
             }
-            case "Bearer": {
+            case "Bearer":
+            case "bearer": {
                 if (req.headers.authorization === undefined) return false;
                 // TODO proper token evaluation
                 const auth = req.headers.authorization.split(" ");
@@ -592,11 +759,7 @@ export default class HttpServer implements ProtocolServer {
         // User provided a bunch of security schemes but no thing.security
         // we select one for him. We select the first supported scheme.
         const secCandidate = Object.keys(thing.securityDefinitions).find((key) => {
-            let scheme = thing.securityDefinitions[key].scheme;
-            // HTTP Authentication Scheme for OAuth does not contain the version number
-            // see https://www.iana.org/assignments/http-authschemes/http-authschemes.xhtml
-            // remove version number for oauth2 schemes
-            scheme = scheme === "oauth2" ? scheme.split("2")[0] : scheme;
+            const scheme = thing.securityDefinitions[key].scheme;
             return this.supportedSecuritySchemes.includes(scheme.toLocaleLowerCase());
         });
 
@@ -610,10 +773,6 @@ export default class HttpServer implements ProtocolServer {
                         .join(", ")
             );
         }
-
-        const selectedSecurityScheme = thing.securityDefinitions[secCandidate];
-        thing.securityDefinitions = {};
-        thing.securityDefinitions[secCandidate] = selectedSecurityScheme;
 
         thing.security = [secCandidate];
     }

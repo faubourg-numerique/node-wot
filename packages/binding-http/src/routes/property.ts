@@ -13,14 +13,8 @@
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
 import { IncomingMessage, ServerResponse } from "http";
-import { Content, Helpers, ProtocolHelpers, createLoggers } from "@node-wot/core";
-import {
-    isEmpty,
-    respondUnallowedMethod,
-    securitySchemeToHttpHeader,
-    setCorsForThing,
-    validOrDefaultRequestContentType,
-} from "./common";
+import { Content, Helpers, createLoggers } from "@node-wot/core";
+import { isEmpty, respondUnallowedMethod, authorizeRequest, validOrDefaultRequestContentType } from "./common";
 import HttpServer from "../http-server";
 
 const { error, warn } = createLoggers("binding-http", "routes", "property");
@@ -67,30 +61,17 @@ export default async function propertyRoute(
         return;
     }
 
-    const options: WoT.InteractionOptions & { formIndex: number } = {
-        formIndex: ProtocolHelpers.findRequestMatchingFormIndex(property.forms, this.scheme, req.url, contentType),
-    };
+    const operation =
+        req.method === "PUT" || (req.method === "OPTIONS" && req.headers["access-control-request-method"] === "PUT")
+            ? "writeproperty"
+            : "readproperty";
+    const candidates = this.findRequestForms(property.forms, req.url, operation, contentType);
+    const formIndex = await authorizeRequest(this, thing, req, res, property.forms, candidates, "GET, PUT");
+    if (formIndex == null) return;
+
+    const options: WoT.InteractionOptions & { formIndex: number } = { formIndex };
     const uriVariables = Helpers.parseUrlParameters(req.url, thing.uriVariables, property.uriVariables);
-
-    if (!isEmpty(uriVariables)) {
-        options.uriVariables = uriVariables;
-    }
-
-    // TODO: refactor this part to move into a common place
-    setCorsForThing(req, res, thing);
-    let corsPreflightWithCredentials = false;
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-
-    if (securityScheme !== "nosec" && !(await this.checkCredentials(thing, req))) {
-        if (req.method === "OPTIONS" && req.headers.origin != null) {
-            corsPreflightWithCredentials = true;
-        } else {
-            res.setHeader("WWW-Authenticate", `${securitySchemeToHttpHeader(securityScheme)} realm="${thing.id}"`);
-            res.writeHead(401);
-            res.end();
-            return;
-        }
-    }
+    if (!isEmpty(uriVariables)) options.uriVariables = uriVariables;
 
     if (req.method === "GET") {
         try {
@@ -126,8 +107,6 @@ export default async function propertyRoute(
         }
         // resource found and response sent
     } else {
-        // may have been OPTIONS that failed the credentials check
-        // as a result, we pass corsPreflightWithCredentials
-        respondUnallowedMethod(req, res, "GET, PUT", corsPreflightWithCredentials);
+        respondUnallowedMethod(req, res, "GET, PUT");
     } // Property exists?
 }

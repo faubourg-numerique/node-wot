@@ -13,8 +13,8 @@
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
 import { IncomingMessage, ServerResponse } from "http";
-import { Content, Helpers, ProtocolHelpers, createLoggers } from "@node-wot/core";
-import { isEmpty, respondUnallowedMethod, securitySchemeToHttpHeader, setCorsForThing } from "./common";
+import { Content, Helpers, createLoggers } from "@node-wot/core";
+import { isEmpty, authorizeRequest } from "./common";
 import HttpServer from "../http-server";
 
 const { debug, warn } = createLoggers("binding-http", "routes", "property", "observe");
@@ -48,30 +48,15 @@ export default async function propertyObserveRoute(
         return;
     }
 
-    const options: WoT.InteractionOptions & { formIndex: number } = {
-        formIndex: ProtocolHelpers.findRequestMatchingFormIndex(property.forms, this.scheme, req.url, contentType),
-    };
+    const candidates = this.findRequestForms(property.forms, req.url, "observeproperty", contentType);
+    const formIndex = await authorizeRequest(this, thing, req, res, property.forms, candidates, "GET");
+    if (formIndex == null) return;
+
+    const options: WoT.InteractionOptions & { formIndex: number } = { formIndex };
     const uriVariables = Helpers.parseUrlParameters(req.url, thing.uriVariables, property.uriVariables);
-    if (!isEmpty(uriVariables)) {
-        options.uriVariables = uriVariables;
-    }
-
-    // TODO: refactor this part to move into a common place
-    setCorsForThing(req, res, thing);
-    let corsPreflightWithCredentials = false;
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-
-    if (securityScheme !== "nosec" && !(await this.checkCredentials(thing, req))) {
-        if (req.method === "OPTIONS" && req.headers.origin != null) {
-            corsPreflightWithCredentials = true;
-        } else {
-            res.setHeader("WWW-Authenticate", `${securitySchemeToHttpHeader(securityScheme)} realm="${thing.id}"`);
-            res.writeHead(401);
-            res.end();
-            return;
-        }
-    }
+    if (!isEmpty(uriVariables)) options.uriVariables = uriVariables;
     const propertyName = _params.property;
+
     if (req.method === "GET") {
         const listener = async (value: Content) => {
             try {
@@ -112,7 +97,5 @@ export default async function propertyObserveRoute(
         // TODO: set the Content-Type header to the type of the property
         res.writeHead(202);
         res.end();
-    } else {
-        respondUnallowedMethod(req, res, "GET", corsPreflightWithCredentials);
     }
 }

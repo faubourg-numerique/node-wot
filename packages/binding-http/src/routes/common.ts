@@ -12,8 +12,9 @@
  *
  * SPDX-License-Identifier: EPL-2.0 OR W3C-20150513
  ********************************************************************************/
-import { ContentSerdes, ExposedThing, Helpers, createLoggers } from "@node-wot/core";
+import { ContentSerdes, ExposedThing, Form, Helpers, createLoggers } from "@node-wot/core";
 import { IncomingMessage, ServerResponse } from "http";
+import type HttpServer from "../http-server";
 
 const { debug, warn } = createLoggers("binding-http", "routes", "common");
 
@@ -91,15 +92,82 @@ export function securitySchemeToHttpHeader(scheme: string): string {
     return first.toUpperCase() + rest.join("").toLowerCase();
 }
 
-export function setCorsForThing(req: IncomingMessage, res: ServerResponse, thing: ExposedThing): void {
-    const securityScheme = thing.securityDefinitions[Helpers.toStringArray(thing.security)[0]].scheme;
-    // Set CORS headers
-
+function setCors(req: IncomingMessage, res: ServerResponse, secured: boolean): void {
     const origin = req.headers.origin;
-    if (securityScheme !== "nosec" && origin != null) {
+    if (secured && origin != null) {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Access-Control-Allow-Credentials", "true");
     } else {
         res.setHeader("Access-Control-Allow-Origin", "*");
     }
+}
+
+function requiresCredentials(server: HttpServer, thing: ExposedThing, form?: Form): boolean {
+    const schemes = server.getSecuritySchemes(thing, form);
+    return form?.scopes != null || schemes.length === 0 || schemes.some((scheme) => scheme.scheme !== "nosec");
+}
+
+export async function selectAuthorizedForm(
+    server: HttpServer,
+    thing: ExposedThing,
+    req: IncomingMessage,
+    forms: Form[] | undefined,
+    candidates: number[]
+): Promise<number | undefined> {
+    for (const index of candidates) {
+        const form = forms?.[index];
+        if (!requiresCredentials(server, thing, form) || (await server.checkCredentials(thing, req, form))) {
+            return index;
+        }
+    }
+    return undefined;
+}
+
+export function respondUnauthorized(
+    server: HttpServer,
+    thing: ExposedThing,
+    req: IncomingMessage,
+    res: ServerResponse,
+    forms: Form[] | undefined,
+    candidates: number[]
+): void {
+    setCors(req, res, true);
+    const challenges = new Set(
+        candidates
+            .flatMap((index) => server.getSecuritySchemes(thing, forms?.[index]))
+            .flatMap(({ scheme }) =>
+                scheme === "" || scheme === "nosec" ? [] : [`${securitySchemeToHttpHeader(scheme)} realm="${thing.id}"`]
+            )
+    );
+    if (challenges.size > 0) res.setHeader("WWW-Authenticate", [...challenges].join(", "));
+    res.writeHead(401);
+    res.end();
+}
+
+export async function authorizeRequest(
+    server: HttpServer,
+    thing: ExposedThing,
+    req: IncomingMessage,
+    res: ServerResponse,
+    forms: Form[] | undefined,
+    candidates: number[],
+    allowedMethods: string
+): Promise<number | undefined> {
+    if (req.method === "OPTIONS") {
+        const secured = candidates.some((index) => requiresCredentials(server, thing, forms?.[index]));
+        respondUnallowedMethod(req, res, allowedMethods, secured);
+        return;
+    }
+    if (candidates.length === 0) {
+        res.writeHead(404);
+        res.end();
+        return;
+    }
+    const index = await selectAuthorizedForm(server, thing, req, forms, candidates);
+    if (index == null) {
+        respondUnauthorized(server, thing, req, res, forms, candidates);
+    } else {
+        setCors(req, res, requiresCredentials(server, thing, forms?.[index]));
+    }
+    return index;
 }

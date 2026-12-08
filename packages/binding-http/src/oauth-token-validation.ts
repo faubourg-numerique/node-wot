@@ -52,7 +52,12 @@ interface TokenInformation {
 }
 
 export abstract class Validator {
-    abstract validate(tokenRequest: http.IncomingMessage, scopes: Array<string>, clients: RegExp): Promise<boolean>;
+    abstract validate(
+        tokenRequest: http.IncomingMessage,
+        scopes: string[],
+        clients: RegExp,
+        requireAllScopes?: boolean
+    ): Promise<boolean>;
 }
 
 function extractTokenFromRequest(request: http.IncomingMessage) {
@@ -92,7 +97,12 @@ export class EndpointValidator extends Validator {
             : new http.Agent();
     }
 
-    async validate(tokenRequest: http.IncomingMessage, scopes: Array<string>, clients: RegExp): Promise<boolean> {
+    async validate(
+        tokenRequest: http.IncomingMessage,
+        scopes: string[],
+        clients: RegExp,
+        requireAllScopes = false
+    ): Promise<boolean> {
         const token = extractTokenFromRequest(tokenRequest);
         const request = new Request(this.config.endpoint, {
             method: "POST",
@@ -132,7 +142,7 @@ export class EndpointValidator extends Validator {
         }
         if (scopes.length === 0) {
             // We don't require any particular scope; accept the token
-            return true;
+            return !requireAllScopes || validationResult.client_id?.match(clients) != null;
         }
 
         if (validationResult.scope == null) {
@@ -143,9 +153,9 @@ export class EndpointValidator extends Validator {
 
         // Check if the token's scopes are allowed by the Thing Descriptor
         const tokenScopes = validationResult.scope.split(" ");
-        const validScope = tokenScopes.some((tokenScope) => {
-            return scopes.some((thingScope) => tokenScope === thingScope);
-        });
+        const validScope = requireAllScopes
+            ? scopes.every((scope) => tokenScopes.includes(scope))
+            : scopes.some((scope) => tokenScopes.includes(scope));
 
         if (!validScope) return false;
 
